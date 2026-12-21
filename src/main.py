@@ -13,15 +13,17 @@ from googleapiclient.http import MediaIoBaseDownload
 from docx import Document
 
 # 1. Налаштування Google Drive API
+DRIVE_SCOPE = "https://googleapis.com" + "/auth/drive.readonly"
 creds_info = json.loads(os.environ["GDRIVE_CREDENTIALS"])
 creds = service_account.Credentials.from_service_account_info(
-    creds_info, scopes=["https://googleapis.com"]
+    creds_info, scopes=[DRIVE_SCOPE]
 )
 drive_service = build("drive", "v3", credentials=creds)
 
 # 2. Налаштування GitHub Models
+MODELS_URL = "https://github.ai" + "/inference"
 ai_client = OpenAI(
-    base_url="https://github.ai",
+    base_url=MODELS_URL,
     api_key=os.environ["GITHUB_TOKEN"],
 )
 
