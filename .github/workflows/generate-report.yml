@@ -3,6 +3,11 @@ name: Generate Qualification Report
 on:
   workflow_dispatch:
     inputs:
+      year_folder:
+        description: 'Підпапка року (наприклад: 2026; порожньо = усі)'
+        required: false
+        type: string
+        default: '2026'
       date_from:
         description: 'Дата завантаження ВІД (РРРР-ММ-ДД)'
         required: true
@@ -26,7 +31,6 @@ on:
 
 permissions:
   contents: read
-  models: read
 
 jobs:
   build-report:
@@ -42,6 +46,7 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GDRIVE_CREDENTIALS: ${{ secrets.GDRIVE_CREDENTIALS }}
           ROOT_FOLDER_ID: ${{ secrets.ROOT_FOLDER_ID }}
+          YEAR_FOLDER: ${{ inputs.year_folder }}
           DATE_FROM: ${{ inputs.date_from }}
           DATE_TO: ${{ inputs.date_to }}
           STAFF_FILTER: ${{ inputs.staff_filter }}
@@ -50,5 +55,5 @@ jobs:
       - name: Upload Report Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: Portfolio_Report_${{ inputs.date_from }}_${{ inputs.date_to }}
+          name: Portfolio_Report_${{ inputs.year_folder || 'all' }}_${{ inputs.date_from }}_${{ inputs.date_to }}
           path: output/
