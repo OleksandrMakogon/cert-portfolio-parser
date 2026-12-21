@@ -4,9 +4,9 @@ import json
 import base64
 import time
 import yaml
+import requests
 import pymupdf as fitz
 from collections import defaultdict
-from openai import OpenAI
 from google.oauth2 import service_account
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseDownload
@@ -20,12 +20,8 @@ creds = service_account.Credentials.from_service_account_info(
 )
 drive_service = build("drive", "v3", credentials=creds)
 
-# 2. Налаштування GitHub Models
-MODELS_URL = "".join(["https://", "models.", "github", ".ai/inference"])
-ai_client = OpenAI(
-    base_url=MODELS_URL,
-    api_key=os.environ["GITHUB_TOKEN"],
-)
+# 2. Ендпоінт GitHub Models
+MODELS_CHAT_URL = "".join(["https://", "models.", "github", ".ai/inference/chat/completions"])
 
 # 3. Завантаження промпту та довідника кафедри
 with open(".github/prompts/parse-cert.prompt.yml", "r", encoding="utf-8") as f:
@@ -33,6 +29,28 @@ with open(".github/prompts/parse-cert.prompt.yml", "r", encoding="utf-8") as f:
 
 with open("staff.json", "r", encoding="utf-8") as f:
     staff_list_text = "\n".join(json.load(f))
+
+
+def call_github_model(messages, model_name, temperature=0.1, json_mode=False):
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/vnd.github+json",
+        "Authorization": f"Bearer {os.environ['GITHUB_TOKEN']}",
+    }
+    payload = {
+        "model": model_name,
+        "temperature": temperature,
+        "messages": messages,
+    }
+    if json_mode:
+        payload["response_format"] = {"type": "json_object"}
+
+    resp = requests.post(MODELS_CHAT_URL, json=payload, headers=headers, timeout=90)
+    if not resp.ok:
+        raise RuntimeError(f"Помилка GitHub Models ({resp.status_code}): {resp.text}")
+
+    data = resp.json()
+    return data["choices"][0]["message"]["content"]
 
 
 def get_subfolders(parent_id, name_contains=None):
@@ -92,22 +110,24 @@ def parse_certificate(image_data_url, folder_hint):
         .replace("{{folder_hint}}", folder_hint)
         .replace("{{staff_list}}", staff_list_text)
     )
-    response = ai_client.chat.completions.create(
-        model=prompt_config["model"],
+    messages = [
+        {"role": "system", "content": sys_prompt},
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Витягни дані з документа."},
+                {"type": "image_url", "image_url": {"url": image_data_url}},
+            ],
+        },
+    ]
+    raw_content = call_github_model(
+        messages=messages,
+        model_name=prompt_config["model"],
         temperature=0.1,
-        response_format={"type": "json_object"},
-        messages=[
-            {"role": "system", "content": sys_prompt},
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": "Витягни дані з документа."},
-                    {"type": "image_url", "image_url": {"url": image_data_url}},
-                ],
-            },
-        ],
+        json_mode=True,
     )
-    return json.loads(response.choices[0].message.content)
+    clean_json = raw_content.strip().removeprefix("```json").removesuffix("```").strip()
+    return json.loads(clean_json)
 
 
 def save_outputs(grouped_data, custom_audit_prompt=""):
@@ -154,9 +174,7 @@ def save_outputs(grouped_data, custom_audit_prompt=""):
         f.write(markdown_table)
 
     if custom_audit_prompt.strip():
-        audit_resp = ai_client.chat.completions.create(
-            model="openai/gpt-4o",
-            temperature=0.2,
+        audit_text = call_github_model(
             messages=[
                 {
                     "role": "system",
@@ -167,9 +185,12 @@ def save_outputs(grouped_data, custom_audit_prompt=""):
                     "content": f"Запит: {custom_audit_prompt}\n\nТаблиця:\n{markdown_table}",
                 },
             ],
+            model_name="openai/gpt-4o",
+            temperature=0.2,
+            json_mode=False,
         )
         with open("output/audit_report.txt", "w", encoding="utf-8") as f:
-            f.write(audit_resp.choices[0].message.content)
+            f.write(audit_text)
 
 
 def main():
