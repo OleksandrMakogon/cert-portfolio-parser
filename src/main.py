@@ -20,12 +20,13 @@ creds = service_account.Credentials.from_service_account_info(
 )
 drive_service = build("drive", "v3", credentials=creds)
 
-# 2. Ланцюжок безкоштовних моделей Gemini (якщо одна перевантажена — бере наступну)
+# 2. Ланцюжок безкоштовних моделей Gemini (від найшвидших і найвільніших)
 GEMINI_MODELS = [
-    "gemini-4-hydrogen",
-    "gemini-3.8-flash",
-    "gemini-3.5-flash",
     "gemini-3.5-flash-lite",
+    "gemini-3.6-flash",
+    "gemini-3.1-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-4-hydrogen",
 ]
 
 # 3. Завантаження промпту та довідника кафедри
@@ -63,21 +64,27 @@ def call_gemini(system_prompt, user_text, image_b64=None, image_mime=None, tempe
                 "https://", "generativelanguage.", "googleapis",
                 f".com/v1beta/models/{model_name}:generateContent"
             ])
-            resp = requests.post(
-                api_url,
-                params={"key": os.environ["GEMINI_API_KEY"].strip()},
-                json=payload,
-                headers={"Content-Type": "application/json"},
-                timeout=90,
-            )
+            try:
+                resp = requests.post(
+                    api_url,
+                    params={"key": os.environ["GEMINI_API_KEY"].strip()},
+                    json=payload,
+                    headers={"Content-Type": "application/json"},
+                    timeout=30,
+                )
+            except requests.exceptions.RequestException as e:
+                last_error = f"{model_name} (тайм-аут/мережа): {e}"
+                print(f"      Модель {model_name} не відповіла за 30с, пробую наступну...")
+                continue
+
             if resp.ok:
                 data = resp.json()
                 return data["candidates"][0]["content"]["parts"][0]["text"]
 
             last_error = f"{model_name} ({resp.status_code}): {resp.text[:300]}"
-            if resp.status_code in (429, 500, 502, 503, 504):
-                print(f"      Модель {model_name} тимчасово зайнята ({resp.status_code}), пробую наступну...")
-                time.sleep(2)
+            if resp.status_code in (404, 429, 500, 502, 503, 504):
+                print(f"      Модель {model_name} недоступна ({resp.status_code}), пробую наступну...")
+                time.sleep(1.5)
                 continue
             else:
                 raise RuntimeError(f"Помилка Gemini API: {last_error}")
@@ -229,12 +236,16 @@ def main():
         for y_folder in year_folders:
             files = get_files_in_period(y_folder["id"], date_from, date_to)
             print(f"  У папці '{y_folder['name']}' знайдено файлів: {len(files)}")
+
+            # TEMPORARY: обмеження для тестування (обробляємо тільки перші 2 файли), видалити після перевірки
+            files = files[:2]
+
             for file in files:
                 print(f"    Обробка: {file['name']}")
                 img_b64, img_mime = file_to_base64_parts(file["id"], file["mimeType"])
                 parsed = parse_certificate(img_b64, img_mime, s_folder["name"])
                 grouped_results[parsed["matched_staff"]].append(parsed)
-                time.sleep(5.0)
+                time.sleep(4.0)
 
     save_outputs(grouped_results, custom_audit_prompt)
     print("Готово! Файли збережено в папку output/")
