@@ -220,25 +220,26 @@ def save_outputs(grouped_data, custom_audit_prompt=""):
 
 def main():
     root_id = os.environ["ROOT_FOLDER_ID"].strip()
+    year_folder = os.environ.get("YEAR_FOLDER", "").strip()
     date_from = os.environ["DATE_FROM"].strip()
     date_to = os.environ["DATE_TO"].strip()
     staff_filter = os.environ.get("STAFF_FILTER", "").strip()
     custom_audit_prompt = os.environ.get("CUSTOM_AUDIT_PROMPT", "").strip()
 
-    print(f"Пошук у папці ID: {root_id}, фільтр: '{staff_filter}'")
+    print(f"Пошук у папці ID: {root_id}, підпапка: '{year_folder or 'усі'}', викладач: '{staff_filter or 'усі'}'")
     grouped_results = defaultdict(list)
     staff_folders = get_subfolders(root_id, name_contains=staff_filter or None)
     print(f"Знайдено папок викладачів: {len(staff_folders)}")
 
     for s_folder in staff_folders:
         print(f"Перевірка папки: {s_folder['name']}")
-        year_folders = get_subfolders(s_folder["id"])
+        year_folders = get_subfolders(s_folder["id"], name_contains=year_folder or None)
         for y_folder in year_folders:
             files = get_files_in_period(y_folder["id"], date_from, date_to)
             print(f"  У папці '{y_folder['name']}' знайдено файлів: {len(files)}")
 
-            # TEMPORARY: обмеження для тестування (обробляємо тільки перші 2 файли), видалити після перевірки
-            files = files[:2]
+            # TEMPORARY: розкоментуйте рядок нижче, якщо знову знадобиться обмежити тест двома файлами
+            # files = files[:2]
 
             for file in files:
                 print(f"    Обробка: {file['name']}")
