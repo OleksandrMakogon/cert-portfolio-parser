@@ -1,4 +1,5 @@
 import os
+import re
 import io
 import json
 import base64
@@ -29,13 +30,14 @@ GEMINI_MODELS = [
     "gemini-4-hydrogen",
 ]
 
+DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+
 # 3. Завантаження промпту та довідника кафедри
 with open(".github/prompts/parse-cert.prompt.yml", "r", encoding="utf-8") as f:
     prompt_config = yaml.safe_load(f)
 
 with open("staff.json", "r", encoding="utf-8") as f:
     staff_list_text = "\n".join(json.load(f))
-
 
 def call_gemini(system_prompt, user_text, image_b64=None, image_mime=None, temperature=0.1, json_mode=False):
     parts = [{"text": user_text}]
@@ -58,7 +60,7 @@ def call_gemini(system_prompt, user_text, image_b64=None, image_mime=None, tempe
     }
 
     last_error = ""
-    for attempt in range(3):
+    for attempt in range(2):
         for model_name in GEMINI_MODELS:
             api_url = "".join([
                 "https://", "generativelanguage.", "googleapis",
@@ -82,18 +84,17 @@ def call_gemini(system_prompt, user_text, image_b64=None, image_mime=None, tempe
                 return data["candidates"][0]["content"]["parts"][0]["text"]
 
             last_error = f"{model_name} ({resp.status_code}): {resp.text[:300]}"
-            if resp.status_code in (404, 429, 500, 502, 503, 504):
-                print(f"      Модель {model_name} недоступна ({resp.status_code}), пробую наступну...")
+            if resp.status_code in (400, 404, 429, 500, 502, 503, 504):
+                print(f"      Модель {model_name} повернула {resp.status_code}, пробую наступну...")
                 time.sleep(1.5)
                 continue
             else:
                 raise RuntimeError(f"Помилка Gemini API: {last_error}")
 
-        print("      Усі моделі зайняті, чекаю 10 секунд перед повтором...")
-        time.sleep(10)
+        print("      Пауза 8 секунд перед повторною спробою...")
+        time.sleep(8)
 
-    raise RuntimeError(f"Не вдалося отримати відповідь після кількох спроб. Остання помилка: {last_error}")
-
+    raise RuntimeError(f"Не вдалося обробити документ. Остання помилка: {last_error}")
 
 def get_subfolders(parent_id, name_contains=None):
     query = f"'{parent_id}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false"
@@ -106,7 +107,6 @@ def get_subfolders(parent_id, name_contains=None):
         includeItemsFromAllDrives=True,
     ).execute()
     return res.get("files", [])
-
 
 def get_files_in_period(folder_id, date_from, date_to):
     query = (
@@ -123,38 +123,58 @@ def get_files_in_period(folder_id, date_from, date_to):
     ).execute()
     return res.get("files", [])
 
-
-def file_to_base64_parts(file_id, mime_type):
+def download_file_bytes(file_id):
     request = drive_service.files().get_media(fileId=file_id, supportsAllDrives=True)
     fh = io.BytesIO()
     downloader = MediaIoBaseDownload(fh, request)
     done = False
     while not done:
         _, done = downloader.next_chunk()
-    file_bytes = fh.getvalue()
+    return fh.getvalue()
 
-    if mime_type == "application/pdf":
+def extract_document_payload(file_id, file_name, mime_type):
+    file_bytes = download_file_bytes(file_id)
+
+    # 1. Якщо це Word (.docx) — витягуємо текст напряму
+    if mime_type == DOCX_MIME or file_name.lower().endswith(".docx"):
+        doc = Document(io.BytesIO(file_bytes))
+        paragraphs = [p.text.strip() for p in doc.paragraphs if p.text.strip()]
+        for tbl in doc.tables:
+            for r in tbl.rows:
+                paragraphs.append(" | ".join(c.text.strip() for c in r.cells))
+        extracted_text = "\n".join(paragraphs)
+        return None, None, extracted_text
+
+    # 2. Якщо це PDF — конвертуємо першу сторінку в PNG
+    if mime_type == "application/pdf" or file_name.lower().endswith(".pdf"):
         doc = fitz.open(stream=file_bytes, filetype="pdf")
         pix = doc[0].get_pixmap(dpi=150)
         img_bytes = pix.tobytes("png")
         out_mime = "image/png"
-    else:
+    # 3. Якщо це зображення (JPG, PNG, WEBP)
+    elif mime_type.startswith("image/") or file_name.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
         img_bytes = file_bytes
         out_mime = mime_type if mime_type.startswith("image/") else "image/jpeg"
+    else:
+        return None, None, None  # Непідтримуваний формат (наприклад, .doc або архів)
 
     b64 = base64.b64encode(img_bytes).decode("utf-8")
-    return b64, out_mime
+    return b64, out_mime, None
 
-
-def parse_certificate(image_b64, image_mime, folder_hint):
+def parse_certificate(image_b64, image_mime, raw_text, folder_hint):
     sys_prompt = (
         prompt_config["messages"][0]["content"]
         .replace("{{folder_hint}}", folder_hint)
         .replace("{{staff_list}}", staff_list_text)
     )
+    if raw_text:
+        user_msg = f"Витягни дані з тексту документа згідно з інструкцією:\n\n{raw_text}"
+    else:
+        user_msg = "Витягни дані з документа згідно з інструкцією."
+
     raw_content = call_gemini(
         system_prompt=sys_prompt,
-        user_text="Витягни дані з документа згідно з інструкцією.",
+        user_text=user_msg,
         image_b64=image_b64,
         image_mime=image_mime,
         temperature=0.1,
@@ -166,8 +186,18 @@ def parse_certificate(image_b64, image_mime, folder_hint):
         return data[0] if data else {}
     return data
 
+def fill_activity_cell(cell, text):
+    p = cell.paragraphs[0]
+    p.text = ""
+    parts = re.split(r"(\*[^*]+\*)", text)
+    for part in parts:
+        if part.startswith("*") and part.endswith("*") and len(part) > 2:
+            run = p.add_run(part[1:-1])
+            run.italic = True
+        else:
+            p.add_run(part)
 
-def save_outputs(grouped_data, custom_audit_prompt=""):
+def save_outputs(grouped_data, skipped_files, custom_audit_prompt=""):
     os.makedirs("output", exist_ok=True)
 
     template_path = "templates/report_template.docx"
@@ -191,7 +221,7 @@ def save_outputs(grouped_data, custom_audit_prompt=""):
             dur = item.get("date_and_duration", "")
             cred = item.get("credits", "")
 
-            row.cells[2].text = act
+            fill_activity_cell(row.cells[2], act)
             row.cells[3].text = loc
             row.cells[4].text = dur
             row.cells[5].text = cred
@@ -210,6 +240,10 @@ def save_outputs(grouped_data, custom_audit_prompt=""):
     with open("output/report.md", "w", encoding="utf-8") as f:
         f.write(markdown_table)
 
+    if skipped_files:
+        with open("output/skipped_files.txt", "w", encoding="utf-8") as f:
+            f.write("Файли, які не вдалося обробити автоматично:\n" + "\n".join(skipped_files))
+
     if custom_audit_prompt.strip():
         audit_text = call_gemini(
             system_prompt="Ти — методист кафедри. Проаналізуй згенеровану таблицю підвищення кваліфікації за запитом користувача.",
@@ -219,7 +253,6 @@ def save_outputs(grouped_data, custom_audit_prompt=""):
         )
         with open("output/audit_report.txt", "w", encoding="utf-8") as f:
             f.write(audit_text)
-
 
 def main():
     root_id = os.environ["ROOT_FOLDER_ID"].strip()
@@ -231,6 +264,7 @@ def main():
 
     print(f"Пошук у папці ID: {root_id}, підпапка: '{year_folder or 'усі'}', викладач: '{staff_filter or 'усі'}'")
     grouped_results = defaultdict(list)
+    skipped_files = []
     staff_folders = get_subfolders(root_id, name_contains=staff_filter or None)
     print(f"Знайдено папок викладачів: {len(staff_folders)}")
 
@@ -241,19 +275,29 @@ def main():
             files = get_files_in_period(y_folder["id"], date_from, date_to)
             print(f"  У папці '{y_folder['name']}' знайдено файлів: {len(files)}")
 
-            # TEMPORARY: розкоментуйте рядок нижче, якщо знову знадобиться обмежити тест двома файлами
-            # files = files[:2]
-
             for file in files:
                 print(f"    Обробка: {file['name']}")
-                img_b64, img_mime = file_to_base64_parts(file["id"], file["mimeType"])
-                parsed = parse_certificate(img_b64, img_mime, s_folder["name"])
-                grouped_results[parsed["matched_staff"]].append(parsed)
-                time.sleep(4.0)
+                try:
+                    img_b64, img_mime, raw_text = extract_document_payload(
+                        file["id"], file["name"], file["mimeType"]
+                    )
+                    if not img_b64 and not raw_text:
+                        msg = f"{s_folder['name']} / {file['name']} (непідтримуваний формат: {file['mimeType']})"
+                        print(f"      Пропускаю: {msg}")
+                        skipped_files.append(msg)
+                        continue
 
-    save_outputs(grouped_results, custom_audit_prompt)
+                    parsed = parse_certificate(img_b64, img_mime, raw_text, s_folder["name"])
+                    grouped_results[parsed["matched_staff"]].append(parsed)
+                except Exception as e:
+                    msg = f"{s_folder['name']} / {file['name']} -> {e}"
+                    print(f"      ПОМИЛКА на файлі (пропускаю, йду далі): {msg}")
+                    skipped_files.append(msg)
+
+                time.sleep(3.5)
+
+    save_outputs(grouped_results, skipped_files, custom_audit_prompt)
     print("Готово! Файли збережено в папку output/")
-
 
 if __name__ == "__main__":
     main()
