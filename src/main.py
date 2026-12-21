@@ -12,22 +12,26 @@ from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseDownload
 from docx import Document
 
+# 1. Налаштування Google Drive API
 creds_info = json.loads(os.environ["GDRIVE_CREDENTIALS"])
 creds = service_account.Credentials.from_service_account_info(
     creds_info, scopes=["https://googleapis.com"]
 )
 drive_service = build("drive", "v3", credentials=creds)
 
+# 2. Налаштування GitHub Models
 ai_client = OpenAI(
     base_url="https://github.ai",
     api_key=os.environ["GITHUB_TOKEN"],
 )
 
-with open("prompts/parse-cert.prompt.yml", "r", encoding="utf-8") as f:
+# 3. Завантаження промпту та довідника кафедри
+with open(".github/prompts/parse-cert.prompt.yml", "r", encoding="utf-8") as f:
     prompt_config = yaml.safe_load(f)
 
 with open("staff.json", "r", encoding="utf-8") as f:
     staff_list_text = "\n".join(json.load(f))
+
 
 def get_subfolders(parent_id, name_contains=None):
     query = f"'{parent_id}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false"
@@ -40,6 +44,7 @@ def get_subfolders(parent_id, name_contains=None):
         includeItemsFromAllDrives=True,
     ).execute()
     return res.get("files", [])
+
 
 def get_files_in_period(folder_id, date_from, date_to):
     query = (
@@ -55,6 +60,7 @@ def get_files_in_period(folder_id, date_from, date_to):
         includeItemsFromAllDrives=True,
     ).execute()
     return res.get("files", [])
+
 
 def file_to_base64_url(file_id, mime_type):
     request = drive_service.files().get_media(fileId=file_id, supportsAllDrives=True)
@@ -76,6 +82,7 @@ def file_to_base64_url(file_id, mime_type):
 
     b64 = base64.b64encode(img_bytes).decode("utf-8")
     return f"data:{out_mime};base64,{b64}"
+
 
 def parse_certificate(image_data_url, folder_hint):
     sys_prompt = (
@@ -100,9 +107,15 @@ def parse_certificate(image_data_url, folder_hint):
     )
     return json.loads(response.choices[0].message.content)
 
+
 def save_outputs(grouped_data, custom_audit_prompt=""):
     os.makedirs("output", exist_ok=True)
-    doc = Document("templates/report_template.docx")
+
+    template_path = "templates/report_template.docx"
+    if not os.path.exists(template_path) and os.path.exists(".github/templates/report_template.docx"):
+        template_path = ".github/templates/report_template.docx"
+
+    doc = Document(template_path)
     table = doc.tables[0]
 
     md_lines = [
@@ -156,6 +169,7 @@ def save_outputs(grouped_data, custom_audit_prompt=""):
         with open("output/audit_report.txt", "w", encoding="utf-8") as f:
             f.write(audit_resp.choices[0].message.content)
 
+
 def main():
     root_id = os.environ["ROOT_FOLDER_ID"].strip()
     date_from = os.environ["DATE_FROM"].strip()
@@ -183,6 +197,7 @@ def main():
 
     save_outputs(grouped_results, custom_audit_prompt)
     print("Готово! Файли збережено в папку output/")
+
 
 if __name__ == "__main__":
     main()
