@@ -20,8 +20,12 @@ creds = service_account.Credentials.from_service_account_info(
 )
 drive_service = build("drive", "v3", credentials=creds)
 
-# 2. Ендпоінт GitHub Models
-MODELS_CHAT_URL = "".join(["https://", "models.", "github", ".ai/inference/chat/completions"])
+# 2. Ендпоінт Google Gemini API (безкоштовний тариф)
+GEMINI_MODEL = "gemini-3.8-flash"
+GEMINI_API_URL = "".join([
+    "https://", "generativelanguage.", "googleapis",
+    f".com/v1beta/models/{GEMINI_MODEL}:generateContent"
+])
 
 # 3. Завантаження промпту та довідника кафедри
 with open(".github/prompts/parse-cert.prompt.yml", "r", encoding="utf-8") as f:
@@ -31,26 +35,38 @@ with open("staff.json", "r", encoding="utf-8") as f:
     staff_list_text = "\n".join(json.load(f))
 
 
-def call_github_model(messages, model_name, temperature=0.1, json_mode=False):
-    headers = {
-        "Content-Type": "application/json",
-        "Accept": "application/vnd.github+json",
-        "Authorization": f"Bearer {os.environ['GITHUB_TOKEN']}",
-    }
-    payload = {
-        "model": model_name,
-        "temperature": temperature,
-        "messages": messages,
-    }
-    if json_mode:
-        payload["response_format"] = {"type": "json_object"}
+def call_gemini(system_prompt, user_text, image_b64=None, image_mime=None, temperature=0.1, json_mode=False):
+    parts = [{"text": user_text}]
+    if image_b64 and image_mime:
+        parts.append({
+            "inlineData": {
+                "mimeType": image_mime,
+                "data": image_b64,
+            }
+        })
 
-    resp = requests.post(MODELS_CHAT_URL, json=payload, headers=headers, timeout=90)
+    generation_config = {"temperature": temperature}
+    if json_mode:
+        generation_config["responseMimeType"] = "application/json"
+
+    payload = {
+        "systemInstruction": {"parts": [{"text": system_prompt}]},
+        "contents": [{"role": "user", "parts": parts}],
+        "generationConfig": generation_config,
+    }
+
+    resp = requests.post(
+        GEMINI_API_URL,
+        params={"key": os.environ["GEMINI_API_KEY"].strip()},
+        json=payload,
+        headers={"Content-Type": "application/json"},
+        timeout=90,
+    )
     if not resp.ok:
-        raise RuntimeError(f"Помилка GitHub Models ({resp.status_code}): {resp.text}")
+        raise RuntimeError(f"Помилка Gemini API ({resp.status_code}): {resp.text[:500]}")
 
     data = resp.json()
-    return data["choices"][0]["message"]["content"]
+    return data["candidates"][0]["content"]["parts"][0]["text"]
 
 
 def get_subfolders(parent_id, name_contains=None):
@@ -82,7 +98,7 @@ def get_files_in_period(folder_id, date_from, date_to):
     return res.get("files", [])
 
 
-def file_to_base64_url(file_id, mime_type):
+def file_to_base64_parts(file_id, mime_type):
     request = drive_service.files().get_media(fileId=file_id, supportsAllDrives=True)
     fh = io.BytesIO()
     downloader = MediaIoBaseDownload(fh, request)
@@ -101,28 +117,20 @@ def file_to_base64_url(file_id, mime_type):
         out_mime = mime_type if mime_type.startswith("image/") else "image/jpeg"
 
     b64 = base64.b64encode(img_bytes).decode("utf-8")
-    return f"data:{out_mime};base64,{b64}"
+    return b64, out_mime
 
 
-def parse_certificate(image_data_url, folder_hint):
+def parse_certificate(image_b64, image_mime, folder_hint):
     sys_prompt = (
         prompt_config["messages"][0]["content"]
         .replace("{{folder_hint}}", folder_hint)
         .replace("{{staff_list}}", staff_list_text)
     )
-    messages = [
-        {"role": "system", "content": sys_prompt},
-        {
-            "role": "user",
-            "content": [
-                {"type": "text", "text": "Витягни дані з документа."},
-                {"type": "image_url", "image_url": {"url": image_data_url}},
-            ],
-        },
-    ]
-    raw_content = call_github_model(
-        messages=messages,
-        model_name=prompt_config["model"],
+    raw_content = call_gemini(
+        system_prompt=sys_prompt,
+        user_text="Витягни дані з документа згідно з інструкцією.",
+        image_b64=image_b64,
+        image_mime=image_mime,
         temperature=0.1,
         json_mode=True,
     )
@@ -174,18 +182,9 @@ def save_outputs(grouped_data, custom_audit_prompt=""):
         f.write(markdown_table)
 
     if custom_audit_prompt.strip():
-        audit_text = call_github_model(
-            messages=[
-                {
-                    "role": "system",
-                    "content": "Ти — методист кафедри. Проаналізуй згенеровану таблицю підвищення кваліфікації за запитом користувача.",
-                },
-                {
-                    "role": "user",
-                    "content": f"Запит: {custom_audit_prompt}\n\nТаблиця:\n{markdown_table}",
-                },
-            ],
-            model_name="openai/gpt-4o",
+        audit_text = call_gemini(
+            system_prompt="Ти — методист кафедри. Проаналізуй згенеровану таблицю підвищення кваліфікації за запитом користувача.",
+            user_text=f"Запит: {custom_audit_prompt}\n\nТаблиця:\n{markdown_table}",
             temperature=0.2,
             json_mode=False,
         )
@@ -213,10 +212,10 @@ def main():
             print(f"  У папці '{y_folder['name']}' знайдено файлів: {len(files)}")
             for file in files:
                 print(f"    Обробка: {file['name']}")
-                img_url = file_to_base64_url(file["id"], file["mimeType"])
-                parsed = parse_certificate(img_url, s_folder["name"])
+                img_b64, img_mime = file_to_base64_parts(file["id"], file["mimeType"])
+                parsed = parse_certificate(img_b64, img_mime, s_folder["name"])
                 grouped_results[parsed["matched_staff"]].append(parsed)
-                time.sleep(1.5)
+                time.sleep(6.0)
 
     save_outputs(grouped_results, custom_audit_prompt)
     print("Готово! Файли збережено в папку output/")
