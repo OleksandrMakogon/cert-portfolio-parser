@@ -161,7 +161,10 @@ def parse_certificate(image_b64, image_mime, folder_hint):
         json_mode=True,
     )
     clean_json = raw_content.strip().removeprefix("```json").removesuffix("```").strip()
-    return json.loads(clean_json)
+    data = json.loads(clean_json)
+    if isinstance(data, list):
+        return data[0] if data else {}
+    return data
 
 
 def save_outputs(grouped_data, custom_audit_prompt=""):
