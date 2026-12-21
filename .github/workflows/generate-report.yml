@@ -1,0 +1,54 @@
+name: Generate Qualification Report
+
+on:
+  workflow_dispatch:
+    inputs:
+      date_from:
+        description: 'Дата завантаження ВІД (РРРР-ММ-ДД)'
+        required: true
+        type: string
+        default: '2026-01-01'
+      date_to:
+        description: 'Дата завантаження ДО (РРРР-ММ-ДД)'
+        required: true
+        type: string
+        default: '2026-12-31'
+      staff_filter:
+        description: 'Прізвище викладача (порожньо = всі)'
+        required: false
+        type: string
+        default: ''
+      custom_audit_prompt:
+        description: 'Довільний промпт перевірки (необовʼязково)'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+  models: read
+
+jobs:
+  build-report:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -r requirements.txt
+      - name: Run certificate parser
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GDRIVE_CREDENTIALS: ${{ secrets.GDRIVE_CREDENTIALS }}
+          ROOT_FOLDER_ID: ${{ secrets.ROOT_FOLDER_ID }}
+          DATE_FROM: ${{ inputs.date_from }}
+          DATE_TO: ${{ inputs.date_to }}
+          STAFF_FILTER: ${{ inputs.staff_filter }}
+          CUSTOM_AUDIT_PROMPT: ${{ inputs.custom_audit_prompt }}
+        run: python src/main.py
+      - name: Upload Report Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Portfolio_Report_${{ inputs.date_from }}_${{ inputs.date_to }}
+          path: output/
