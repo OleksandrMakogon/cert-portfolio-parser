@@ -4,6 +4,7 @@ import io
 import json
 import base64
 import time
+import zipfile
 import yaml
 import requests
 import pymupdf as fitz
@@ -31,6 +32,17 @@ GEMINI_MODELS = [
 ]
 
 DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+GDOC_MIME = "application/vnd.google-apps.document"
+CODE_FENCE = "`" * 3
+
+# Український алфавіт для правильного сортування прізвищ (з урахуванням Ґ, Є, І, Ї)
+UKR_ALPHABET = "абвгґдеєжзиіїйклмнопрстуфхцчшщьюя"
+UKR_ORDER = {char: idx for idx, char in enumerate(UKR_ALPHABET)}
+
+
+def ukrainian_sort_key(text):
+    return [UKR_ORDER.get(ch, 100 + ord(ch)) for ch in text.lower()]
+
 
 # 3. Завантаження промпту та довідника кафедри
 with open(".github/prompts/parse-cert.prompt.yml", "r", encoding="utf-8") as f:
@@ -38,6 +50,7 @@ with open(".github/prompts/parse-cert.prompt.yml", "r", encoding="utf-8") as f:
 
 with open("staff.json", "r", encoding="utf-8") as f:
     staff_list_text = "\n".join(json.load(f))
+
 
 def call_gemini(system_prompt, user_text, image_b64=None, image_mime=None, temperature=0.1, json_mode=False):
     parts = [{"text": user_text}]
@@ -76,12 +89,14 @@ def call_gemini(system_prompt, user_text, image_b64=None, image_mime=None, tempe
                 )
             except requests.exceptions.RequestException as e:
                 last_error = f"{model_name} (тайм-аут/мережа): {e}"
-                print(f"      Модель {model_name} не відповіла за 30с, пробую наступну...")
+                print(f"      Модель {model_name} не відповіла за 30 с, пробую наступну...")
                 continue
 
             if resp.ok:
                 data = resp.json()
-                return data["candidates"][0]["content"]["parts"][0]["text"]
+                first_cand = next(iter(data["candidates"]))
+                first_part = next(iter(first_cand["content"]["parts"]))
+                return first_part["text"]
 
             last_error = f"{model_name} ({resp.status_code}): {resp.text[:300]}"
             if resp.status_code in (400, 404, 429, 500, 502, 503, 504):
@@ -94,7 +109,8 @@ def call_gemini(system_prompt, user_text, image_b64=None, image_mime=None, tempe
         print("      Пауза 8 секунд перед повторною спробою...")
         time.sleep(8)
 
-    raise RuntimeError(f"Не вдалося обробити документ. Остання помилка: {last_error}")
+    raise RuntimeError(f"Не вдалося отримати відповідь від Gemini. Остання помилка: {last_error}")
+
 
 def get_subfolders(parent_id, name_contains=None):
     query = f"'{parent_id}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false"
@@ -107,6 +123,7 @@ def get_subfolders(parent_id, name_contains=None):
         includeItemsFromAllDrives=True,
     ).execute()
     return res.get("files", [])
+
 
 def get_files_in_period(folder_id, date_from, date_to):
     query = (
@@ -123,8 +140,12 @@ def get_files_in_period(folder_id, date_from, date_to):
     ).execute()
     return res.get("files", [])
 
-def download_file_bytes(file_id):
-    request = drive_service.files().get_media(fileId=file_id, supportsAllDrives=True)
+
+def download_file_bytes(file_id, export_mime=None):
+    if export_mime:
+        request = drive_service.files().export_media(fileId=file_id, mimeType=export_mime)
+    else:
+        request = drive_service.files().get_media(fileId=file_id, supportsAllDrives=True)
     fh = io.BytesIO()
     downloader = MediaIoBaseDownload(fh, request)
     done = False
@@ -132,38 +153,60 @@ def download_file_bytes(file_id):
         _, done = downloader.next_chunk()
     return fh.getvalue()
 
+
 def extract_document_payload(file_id, file_name, mime_type):
+    # 1. Документ Word (.docx) або нативний Google Документ
+    if mime_type in (DOCX_MIME, GDOC_MIME) or file_name.lower().endswith(".docx"):
+        export_mime = DOCX_MIME if mime_type == GDOC_MIME else None
+        file_bytes = download_file_bytes(file_id, export_mime=export_mime)
+        doc = Document(io.BytesIO(file_bytes))
+
+        # Витягуємо весь XML-текст документа (включно з таблицями, рамками та написами)
+        all_text_parts = [t.strip() for t in doc.element.body.itertext() if t.strip()]
+        extracted_text = " ".join(all_text_parts)
+
+        if len(extracted_text) > 30:
+            return None, None, extracted_text
+
+        # Якщо тексту замало (наприклад, скан вставили картинкою всередину Word) — дістаємо зображення
+        with zipfile.ZipFile(io.BytesIO(file_bytes)) as z:
+            media_files = [
+                f for f in z.namelist()
+                if f.startswith("word/media/") and f.lower().endswith((".png", ".jpg", ".jpeg"))
+            ]
+            if media_files:
+                first_media = next(iter(media_files))
+                img_bytes = z.read(first_media)
+                out_mime = "image/png" if first_media.lower().endswith(".png") else "image/jpeg"
+                b64 = base64.b64encode(img_bytes).decode("utf-8")
+                return b64, out_mime, None
+
+        return None, None, None
+
     file_bytes = download_file_bytes(file_id)
 
-    # 1. Якщо це Word (.docx) — витягуємо текст напряму
-    if mime_type == DOCX_MIME or file_name.lower().endswith(".docx"):
-        doc = Document(io.BytesIO(file_bytes))
-        paragraphs = [p.text.strip() for p in doc.paragraphs if p.text.strip()]
-        for tbl in doc.tables:
-            for r in tbl.rows:
-                paragraphs.append(" | ".join(c.text.strip() for c in r.cells))
-        extracted_text = "\n".join(paragraphs)
-        return None, None, extracted_text
-
-    # 2. Якщо це PDF — конвертуємо першу сторінку в PNG
+    # 2. PDF-файл -> конвертуємо першу сторінку в PNG
     if mime_type == "application/pdf" or file_name.lower().endswith(".pdf"):
         doc = fitz.open(stream=file_bytes, filetype="pdf")
-        pix = doc[0].get_pixmap(dpi=150)
+        pix = doc.load_page(0).get_pixmap(dpi=150)
         img_bytes = pix.tobytes("png")
+        doc.close()
         out_mime = "image/png"
-    # 3. Якщо це зображення (JPG, PNG, WEBP)
+    # 3. Зображення (JPG, PNG, WEBP)
     elif mime_type.startswith("image/") or file_name.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
         img_bytes = file_bytes
         out_mime = mime_type if mime_type.startswith("image/") else "image/jpeg"
     else:
-        return None, None, None  # Непідтримуваний формат (наприклад, .doc або архів)
+        return None, None, None
 
     b64 = base64.b64encode(img_bytes).decode("utf-8")
     return b64, out_mime, None
 
+
 def parse_certificate(image_b64, image_mime, raw_text, folder_hint):
+    first_msg = next(iter(prompt_config["messages"]))
     sys_prompt = (
-        prompt_config["messages"][0]["content"]
+        first_msg["content"]
         .replace("{{folder_hint}}", folder_hint)
         .replace("{{staff_list}}", staff_list_text)
     )
@@ -180,22 +223,35 @@ def parse_certificate(image_b64, image_mime, raw_text, folder_hint):
         temperature=0.1,
         json_mode=True,
     )
-    clean_json = raw_content.strip().removeprefix("```json").removesuffix("```").strip()
+    clean_json = (
+        raw_content.strip()
+        .removeprefix(CODE_FENCE + "json")
+        .removesuffix(CODE_FENCE)
+        .strip()
+    )
     data = json.loads(clean_json)
+
     if isinstance(data, list):
-        return data[0] if data else {}
+        data = next(iter(data), {})
+
+    if not isinstance(data, dict) or not data.get("matched_staff") or not data.get("activity_and_doc"):
+        raise ValueError(f"Модель повернула порожній або неповний JSON: {clean_json[:200]}")
+
     return data
 
+
 def fill_activity_cell(cell, text):
-    p = cell.paragraphs[0]
+    p = next(iter(cell.paragraphs))
     p.text = ""
+    # Розбиваємо текст по фрагментах у зірочках *...*, щоб виділити реквізити курсивом
     parts = re.split(r"(\*[^*]+\*)", text)
     for part in parts:
         if part.startswith("*") and part.endswith("*") and len(part) > 2:
-            run = p.add_run(part[1:-1])
+            run = p.add_run(part.strip("*"))
             run.italic = True
         else:
             p.add_run(part)
+
 
 def save_outputs(grouped_data, skipped_files, custom_audit_prompt=""):
     os.makedirs("output", exist_ok=True)
@@ -205,32 +261,44 @@ def save_outputs(grouped_data, skipped_files, custom_audit_prompt=""):
         template_path = ".github/templates/report_template.docx"
 
     doc = Document(template_path)
-    table = doc.tables[0]
+    table = next(iter(doc.tables))
 
     md_lines = [
         "| № | П.І.Б., посада | Підвищення кваліфікації | Місце | Дата/тривалість | Кредити ЄКТС |",
         "|---|---|---|---|---|---|",
     ]
 
-    for idx, (staff_name, items) in enumerate(grouped_data.items(), start=1):
+    # 1. Сортування викладачів за українським алфавітом
+    sorted_staff = sorted(grouped_data.items(), key=lambda pair: ukrainian_sort_key(next(iter(pair))))
+
+    for idx, (staff_name, items) in enumerate(sorted_staff, start=1):
+        # 2. Сортування сертифікатів викладача за датою видачі (РРРР-ММ-ДД)
+        sorted_items = sorted(items, key=lambda x: x.get("issue_date_iso") or "9999-12-31")
         start_row_idx = len(table.rows)
-        for item in items:
+
+        for item in sorted_items:
             row = table.add_row()
             act = item.get("activity_and_doc", "")
             loc = item.get("location", "")
             dur = item.get("date_and_duration", "")
             cred = item.get("credits", "")
 
-            fill_activity_cell(row.cells[2], act)
-            row.cells[3].text = loc
-            row.cells[4].text = dur
-            row.cells[5].text = cred
+            cells_it = iter(row.cells)
+            next(cells_it)
+            next(cells_it)
+            c_act, c_loc, c_dur, c_cred = next(cells_it), next(cells_it), next(cells_it), next(cells_it)
+
+            fill_activity_cell(c_act, act)
+            c_loc.text = loc
+            c_dur.text = dur
+            c_cred.text = cred
             md_lines.append(f"| {idx} | {staff_name} | {act} | {loc} | {dur} | {cred} |")
 
         end_row_idx = len(table.rows) - 1
         table.cell(start_row_idx, 0).text = str(idx)
         table.cell(start_row_idx, 1).text = staff_name
 
+        # Об'єднуємо комірки № з/п та П.І.Б., якщо у викладача кілька документів
         if end_row_idx > start_row_idx:
             table.cell(start_row_idx, 0).merge(table.cell(end_row_idx, 0))
             table.cell(start_row_idx, 1).merge(table.cell(end_row_idx, 1))
@@ -240,10 +308,12 @@ def save_outputs(grouped_data, skipped_files, custom_audit_prompt=""):
     with open("output/report.md", "w", encoding="utf-8") as f:
         f.write(markdown_table)
 
+    # Зберігаємо перелік усіх файлів, які не вдалося розпізнати
     if skipped_files:
         with open("output/skipped_files.txt", "w", encoding="utf-8") as f:
-            f.write("Файли, які не вдалося обробити автоматично:\n" + "\n".join(skipped_files))
+            f.write(f"Усього пропущено файлів: {len(skipped_files)}\n\n" + "\n".join(skipped_files))
 
+    # Якщо користувач ввів довільний запит перевірки — запускаємо аудит таблиці
     if custom_audit_prompt.strip():
         audit_text = call_gemini(
             system_prompt="Ти — методист кафедри. Проаналізуй згенеровану таблицю підвищення кваліфікації за запитом користувача.",
@@ -253,6 +323,7 @@ def save_outputs(grouped_data, skipped_files, custom_audit_prompt=""):
         )
         with open("output/audit_report.txt", "w", encoding="utf-8") as f:
             f.write(audit_text)
+
 
 def main():
     root_id = os.environ["ROOT_FOLDER_ID"].strip()
@@ -264,7 +335,7 @@ def main():
 
     print(f"Пошук у папці ID: {root_id}, підпапка: '{year_folder or 'усі'}', викладач: '{staff_filter or 'усі'}'")
     grouped_results = defaultdict(list)
-    skipped_files = []
+    skipped_files = list()
     staff_folders = get_subfolders(root_id, name_contains=staff_filter or None)
     print(f"Знайдено папок викладачів: {len(staff_folders)}")
 
@@ -282,22 +353,23 @@ def main():
                         file["id"], file["name"], file["mimeType"]
                     )
                     if not img_b64 and not raw_text:
-                        msg = f"{s_folder['name']} / {file['name']} (непідтримуваний формат: {file['mimeType']})"
-                        print(f"      Пропускаю: {msg}")
+                        msg = f"{s_folder['name']} / {file['name']} -> Не вдалося витягти текст або зображення (формат: {file['mimeType']})"
+                        print(f"      ПРОПУЩЕНО: {msg}")
                         skipped_files.append(msg)
                         continue
 
                     parsed = parse_certificate(img_b64, img_mime, raw_text, s_folder["name"])
                     grouped_results[parsed["matched_staff"]].append(parsed)
                 except Exception as e:
-                    msg = f"{s_folder['name']} / {file['name']} -> {e}"
-                    print(f"      ПОМИЛКА на файлі (пропускаю, йду далі): {msg}")
+                    msg = f"{s_folder['name']} / {file['name']} -> Помилка: {e}"
+                    print(f"      ПОМИЛКА (записано в skipped_files.txt): {msg}")
                     skipped_files.append(msg)
 
                 time.sleep(3.5)
 
     save_outputs(grouped_results, skipped_files, custom_audit_prompt)
-    print("Готово! Файли збережено в папку output/")
+    print(f"Готово! Успішно оброблено викладачів: {len(grouped_results)}, пропущено файлів: {len(skipped_files)}")
+
 
 if __name__ == "__main__":
     main()
