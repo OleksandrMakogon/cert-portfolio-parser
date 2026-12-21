@@ -39,6 +39,7 @@ jobs:
       - run: pip install -r requirements.txt
       - name: Run certificate parser
         env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GDRIVE_CREDENTIALS: ${{ secrets.GDRIVE_CREDENTIALS }}
           ROOT_FOLDER_ID: ${{ secrets.ROOT_FOLDER_ID }}
