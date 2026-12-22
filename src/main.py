@@ -341,6 +341,16 @@ def save_outputs(grouped_data, skipped_files, parsing_notes, year_label="", cust
             table.cell(start_row_idx, 1).merge(table.cell(end_row_idx, 1))
 
     doc.save("output/report.docx")
+
+    # Зберігаємо сирі дані у форматі JSON для швидкої перевірки та аналізу
+    raw_export = {
+        staff_name: sorted(items, key=lambda x: x.get("issue_date_iso") or "9999-12-31")
+        for staff_name, items in sorted_staff
+    }
+    with open("output/raw_data.json", "w", encoding="utf-8") as f:
+        json.dump(raw_export, f, ensure_ascii=False, indent=2)
+
+    # Зберігаємо таблицю у форматі Markdown для швидкого перегляду та перевірки   
     markdown_table = "\n".join(md_lines)
     with open("output/report.md", "w", encoding="utf-8") as f:
         f.write(markdown_table)
@@ -418,6 +428,7 @@ def main():
                         continue
 
                     parsed = parse_certificate(img_b64, img_mime, raw_text, s_folder["name"])
+                    parsed["_source_file"] = file["name"]
                     time.sleep(3.5)
 
                     staff_name = parsed["matched_staff"]
