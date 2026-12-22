@@ -260,15 +260,45 @@ def fill_activity_cell(cell, text):
             p.add_run(part)
 
 
-def save_outputs(grouped_data, skipped_files, custom_audit_prompt=""):
-    os.makedirs("output", exist_ok=True)
+def update_header_year(doc, year_label):
+    if not year_label:
+        return
+    pattern = re.compile(r"за\s*(?:20\d{2}(?:\s*[–-]\s*20\d{2})?|_+|{{YEAR}})?\s*рік", re.IGNORECASE)
 
+    for p in doc.paragraphs:
+        if pattern.search(p.text):
+            # Якщо вся фраза в одному фрагменті (run) — міняємо прямо в ньому, щоб 100% зберегти стиль
+            for run in p.runs:
+                if pattern.search(run.text):
+                    run.text = pattern.sub(f"за {year_label} рік", run.text)
+                    return
+
+            # Якщо фраза розбита на кілька фрагментів — зберігаємо шрифт першого фрагмента
+            first_run = next(iter(p.runs), None)
+            font_name = first_run.font.name if first_run else None
+            font_size = first_run.font.size if first_run else None
+            is_bold = first_run.bold if first_run else None
+
+            p.text = pattern.sub(f"за {year_label} рік", p.text)
+            for run in p.runs:
+                if font_name:
+                    run.font.name = font_name
+                if font_size:
+                    run.font.size = font_size
+                if is_bold is not None:
+                    run.bold = is_bold
+            return
+
+        
+def save_outputs(grouped_data, skipped_files, year_label="", custom_audit_prompt=""):
+    os.makedirs("output", exist_ok=True)
     template_path = "templates/report_template.docx"
     if not os.path.exists(template_path) and os.path.exists(".github/templates/report_template.docx"):
         template_path = ".github/templates/report_template.docx"
 
     doc = Document(template_path)
-    table = next(iter(doc.tables))
+    update_header_year(doc, year_label)
+    table = doc.tables[0]
 
     md_lines = [
         "| № | П.І.Б., посада | Підвищення кваліфікації | Місце | Дата/тривалість | Кредити ЄКТС |",
@@ -404,7 +434,8 @@ def main():
 
                 time.sleep(3.5)
 
-    save_outputs(grouped_results, skipped_files, custom_audit_prompt)
+    year_label = "–".join(sorted(target_years))
+    save_outputs(grouped_results, skipped_files, year_label, custom_audit_prompt)
     print(f"Готово! Успішно оброблено викладачів: {len(grouped_results)}, пропущено файлів: {len(skipped_files)}")
 
 if __name__ == "__main__":
