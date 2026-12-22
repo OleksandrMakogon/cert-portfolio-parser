@@ -418,6 +418,8 @@ def main():
                         continue
 
                     parsed = parse_certificate(img_b64, img_mime, raw_text, s_folder["name"])
+                    time.sleep(3.5)
+
                     staff_name = parsed["matched_staff"]
 
                     # Перевірка 1: відповідність року видачі документа обраному періоду
@@ -440,9 +442,20 @@ def main():
                     seen_certificates.add(dedup_key)
                     grouped_results[staff_name].append(parsed)
 
-                    note = parsed.get("parsing_note", "").strip()
+                    note = (parsed.get("parsing_note") or "").strip()
                     if note:
-                        note_msg = f"{staff_name} | {file['name']} -> {note}"
+                        act_text = parsed.get("activity_and_doc") or ""
+                        doc_match = re.search(r"\*([^*]+)\*", act_text)
+                        iso_date = parsed.get("issue_date_iso") or ""
+
+                        if doc_match:
+                            doc_ref = doc_match.group(1)
+                        elif iso_date and iso_date != "9999-12-31":
+                            doc_ref = f"від {iso_date}"
+                        else:
+                            doc_ref = "без дати"
+
+                        note_msg = f"{staff_name} | {file['name']} ({doc_ref}) -> {note}"
                         print(f"      ПРИМІТКА ШІ: {note_msg}")
                         parsing_notes.append(note_msg)
                         
@@ -450,8 +463,6 @@ def main():
                     msg = f"{s_folder['name']} / {file['name']} -> Помилка: {e}"
                     print(f"      ПОМИЛКА (записано в skipped_files.txt): {msg}")
                     skipped_files.append(msg)
-
-                time.sleep(3.5)
 
     year_label = "–".join(sorted(target_years))
     save_outputs(grouped_results, skipped_files, parsing_notes, year_label, custom_audit_prompt)
