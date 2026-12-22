@@ -62,7 +62,10 @@ def call_gemini(system_prompt, user_text, image_b64=None, image_mime=None, tempe
             }
         })
 
-    generation_config = {"temperature": temperature}
+    generation_config = {
+        "temperature": temperature,
+        "maxOutputTokens": 8192
+    }
     if json_mode:
         generation_config["responseMimeType"] = "application/json"
 
@@ -140,6 +143,10 @@ def get_files_in_period(folder_id, date_from, date_to):
     ).execute()
     return res.get("files", [])
 
+def make_dedup_key(staff_name, parsed):
+    norm_act = re.sub(r"[\W_]+", "", parsed.get("activity_and_doc", "").lower())
+    norm_dur = re.sub(r"[\W_]+", "", parsed.get("date_and_duration", "").lower())
+    return (staff_name, norm_act, norm_dur)
 
 def download_file_bytes(file_id, export_mime=None):
     if export_mime:
@@ -316,7 +323,11 @@ def save_outputs(grouped_data, skipped_files, custom_audit_prompt=""):
     # Якщо користувач ввів довільний запит перевірки — запускаємо аудит таблиці
     if custom_audit_prompt.strip():
         audit_text = call_gemini(
-            system_prompt="Ти — методист кафедри. Проаналізуй згенеровану таблицю підвищення кваліфікації за запитом користувача.",
+            system_prompt=(
+                "Ти — методист кафедри. Відповідай максимально стисло, по суті, у вигляді "
+                "структурованого списку або таблиці. Без привітань, вступних фраз і покрокового "
+                "переписування всіх сертифікатів — наводь лише фінальні цифри та висновки."
+            ),
             user_text=f"Запит: {custom_audit_prompt}\n\nТаблиця:\n{markdown_table}",
             temperature=0.2,
             json_mode=False,
@@ -333,8 +344,14 @@ def main():
     staff_filter = os.environ.get("STAFF_FILTER", "").strip()
     custom_audit_prompt = os.environ.get("CUSTOM_AUDIT_PROMPT", "").strip()
 
+    target_years = set(re.findall(r"\b20\d{2}\b", year_folder))
+    if not target_years:
+        start_y, end_y = int(date_from[:4]), int(date_to[:4])
+        target_years = {str(y) for y in range(start_y, end_y + 1)}
+
     print(f"Пошук у папці ID: {root_id}, підпапка: '{year_folder or 'усі'}', викладач: '{staff_filter or 'усі'}'")
     grouped_results = defaultdict(list)
+    seen_certificates = set()
     skipped_files = list()
     staff_folders = get_subfolders(root_id, name_contains=staff_filter or None)
     print(f"Знайдено папок викладачів: {len(staff_folders)}")
@@ -353,13 +370,33 @@ def main():
                         file["id"], file["name"], file["mimeType"]
                     )
                     if not img_b64 and not raw_text:
-                        msg = f"{s_folder['name']} / {file['name']} -> Не вдалося витягти текст або зображення (формат: {file['mimeType']})"
+                        msg = f"{s_folder['name']} / {file['name']} -> Не вдалося витягти текст або зображення"
                         print(f"      ПРОПУЩЕНО: {msg}")
                         skipped_files.append(msg)
                         continue
 
                     parsed = parse_certificate(img_b64, img_mime, raw_text, s_folder["name"])
-                    grouped_results[parsed["matched_staff"]].append(parsed)
+                    staff_name = parsed["matched_staff"]
+
+                    # Перевірка 1: відповідність року видачі документа обраному періоду
+                    issue_date = parsed.get("issue_date_iso", "")
+                    year_match = re.match(r"^(20\d{2})-", issue_date)
+                    if year_match and year_match.group(1) not in target_years:
+                        msg = f"{s_folder['name']} / {file['name']} -> Пропущено (рік {year_match.group(1)}): {parsed.get('activity_and_doc', '')}"
+                        print(f"      ПРОПУЩЕНО (ІНШИЙ РІК): {msg}")
+                        skipped_files.append(msg)
+                        continue
+
+                    # Перевірка 2: фільтрація дублікатів для одного викладача
+                    dedup_key = make_dedup_key(staff_name, parsed)
+                    if dedup_key in seen_certificates:
+                        msg = f"{s_folder['name']} / {file['name']} -> Пропущено дублікат: {parsed.get('activity_and_doc', '')}"
+                        print(f"      ПРОПУЩЕНО (ДУБЛІКАТ): {msg}")
+                        skipped_files.append(msg)
+                        continue
+
+                    seen_certificates.add(dedup_key)
+                    grouped_results[staff_name].append(parsed)
                 except Exception as e:
                     msg = f"{s_folder['name']} / {file['name']} -> Помилка: {e}"
                     print(f"      ПОМИЛКА (записано в skipped_files.txt): {msg}")
@@ -369,7 +406,6 @@ def main():
 
     save_outputs(grouped_results, skipped_files, custom_audit_prompt)
     print(f"Готово! Успішно оброблено викладачів: {len(grouped_results)}, пропущено файлів: {len(skipped_files)}")
-
 
 if __name__ == "__main__":
     main()
