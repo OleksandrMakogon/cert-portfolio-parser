@@ -290,7 +290,7 @@ def update_header_year(doc, year_label):
             return
 
         
-def save_outputs(grouped_data, skipped_files, year_label="", custom_audit_prompt=""):
+def save_outputs(grouped_data, skipped_files, parsing_notes, year_label="", custom_audit_prompt=""):
     os.makedirs("output", exist_ok=True)
     template_path = "templates/report_template.docx"
     if not os.path.exists(template_path) and os.path.exists(".github/templates/report_template.docx"):
@@ -366,6 +366,17 @@ def save_outputs(grouped_data, skipped_files, year_label="", custom_audit_prompt
             f.write(audit_text)
 
 
+    if parsing_notes:
+        notes_text = "Журнал обчислень та припущень ШІ:\n\n" + "\n".join(f"- {n}" for n in parsing_notes)
+        with open("output/parsing_notes.txt", "w", encoding="utf-8") as f:
+            f.write(notes_text)
+
+        summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+        if summary_path:
+            with open(summary_path, "a", encoding="utf-8") as f:
+                f.write("\n### Журнал обчислень та припущень ШІ\n" + "\n".join(f"- {n}" for n in parsing_notes) + "\n")
+
+
 def main():
     root_id = os.environ["ROOT_FOLDER_ID"].strip()
     year_folder = os.environ.get("YEAR_FOLDER", "").strip()
@@ -383,6 +394,7 @@ def main():
     grouped_results = defaultdict(list)
     seen_certificates = set()
     skipped_files = list()
+    parsing_notes = []
     staff_folders = get_subfolders(root_id, name_contains=staff_filter or None)
     print(f"Знайдено папок викладачів: {len(staff_folders)}")
 
@@ -427,6 +439,13 @@ def main():
 
                     seen_certificates.add(dedup_key)
                     grouped_results[staff_name].append(parsed)
+
+                    note = parsed.get("parsing_note", "").strip()
+                    if note:
+                        note_msg = f"{staff_name} | {file['name']} -> {note}"
+                        print(f"      ПРИМІТКА ШІ: {note_msg}")
+                        parsing_notes.append(note_msg)
+                        
                 except Exception as e:
                     msg = f"{s_folder['name']} / {file['name']} -> Помилка: {e}"
                     print(f"      ПОМИЛКА (записано в skipped_files.txt): {msg}")
@@ -435,7 +454,7 @@ def main():
                 time.sleep(3.5)
 
     year_label = "–".join(sorted(target_years))
-    save_outputs(grouped_results, skipped_files, year_label, custom_audit_prompt)
+    save_outputs(grouped_results, skipped_files, parsing_notes, year_label, custom_audit_prompt)
     print(f"Готово! Успішно оброблено викладачів: {len(grouped_results)}, пропущено файлів: {len(skipped_files)}")
 
 if __name__ == "__main__":
