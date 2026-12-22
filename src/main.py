@@ -150,7 +150,7 @@ def download_file_bytes(file_id, export_mime=None):
     downloader = MediaIoBaseDownload(fh, request)
     done = False
     while not done:
-        _, done = downloader.next_chunk()
+        _, done = downloader.next_chunk(num_retries=3)
     return fh.getvalue()
 
 
